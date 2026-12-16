@@ -28,6 +28,8 @@ namespace GuzzleHttp\Promise;
  *
  * @implements PromiseInterface<TValue, TReason>
  *
+ * @phpstan-type Handler array{Promise<mixed, mixed>, callable|null, callable|null}
+ *
  * @see https://promisesaplus.com/
  *
  * @final
@@ -36,25 +38,27 @@ class Promise implements PromiseInterface
 {
     use NonSerializableTrait;
 
+    private const WAIT_LIST_BATCH_SIZE = 16;
+
     /** @var self::PENDING|self::FULFILLED|self::REJECTED */
     private string $state = self::PENDING;
 
     /** @var TValue|TReason|PromiseInterface<TValue, TReason>|null */
     private $result;
 
-    /** @var (callable(): void)|null */
+    /** @var Promise<mixed, mixed>|(callable(): void)|null */
     private $cancelFn;
 
     /** @var (callable(bool): void)|null */
     private $waitFn;
 
-    /** @var list<Promise<mixed, mixed>>|null */
+    /** @var list<Promise<mixed, mixed>|PromiseBatch>|null */
     private ?array $waitList = null;
 
-    /** @var list<array{0: PromiseInterface<mixed, mixed>, 1: callable|null, 2: callable|null}>|null */
+    /** @var list<Handler>|null */
     private ?array $handlersBefore = [];
 
-    /** @var list<array{0: PromiseInterface<mixed, mixed>, 1: callable|null, 2: callable|null}>|null */
+    /** @var list<Handler>|null */
     private ?array $handlers = [];
 
     /** @var int Coroutine that created the promise, or -1 outside coroutines. */
@@ -93,10 +97,26 @@ class Promise implements PromiseInterface
         }
 
         if ($this->state === self::PENDING) {
-            $p = new Promise(null, [$this, 'cancel']);
+            // Hypervel walks internal cancellation links without calling cancel() recursively.
+            $p = new Promise();
+            $p->cancelFn = $this::class === self::class ? $this : [$this, 'cancel'];
             $this->handlers[] = [$p, $onFulfilled, $onRejected];
-            $p->waitList = $this->waitList;
-            $p->waitList[] = $this;
+            $list = $this->waitList ?? [];
+            $list[] = $this;
+            if (isset($list[self::WAIT_LIST_BATCH_SIZE - 1])) {
+                // Hypervel shares full batches to bound copying and teardown
+                // depth. Larger batches always precede smaller ones.
+                $level = 0;
+                while (($start = count($list) - self::WAIT_LIST_BATCH_SIZE) >= 0) {
+                    $first = $list[$start];
+                    if (($first instanceof PromiseBatch ? $first->level : 0) !== $level) {
+                        break;
+                    }
+                    $items = array_splice($list, $start);
+                    $list[] = new PromiseBatch(++$level, $items);
+                }
+            }
+            $p->waitList = $list;
 
             return $p;
         }
@@ -168,22 +188,51 @@ class Promise implements PromiseInterface
             throw $this->foreignCall('cancel');
         }
 
-        $this->waitFn = $this->waitList = null;
-
-        if ($this->cancelFn) {
-            $fn = $this->cancelFn;
-            $this->cancelFn = null;
-            try {
-                $fn();
-            } catch (\Throwable $e) {
-                $this->reject($e);
+        // Hypervel avoids capturing the entire chain in every cancellation
+        // exception. Only then() stores a same-owner parent in place of a callback.
+        $promise = $this;
+        $chain = [];
+        $failure = null;
+        while ($promise->state === self::PENDING) {
+            $promise->waitFn = $promise->waitList = null;
+            $fn = $promise->cancelFn;
+            $promise->cancelFn = null;
+            if ($fn instanceof self && $fn::class === self::class) {
+                $chain[] = $promise;
+                $promise = $fn;
+                continue;
             }
+            if ($fn !== null) {
+                try {
+                    $fn();
+                } catch (\Throwable $e) {
+                    $failure = $e;
+                }
+            }
+            break;
         }
 
-        // Reject the promise only if it wasn't rejected in a then callback.
-        /** @psalm-suppress RedundantCondition */
-        if ($this->state === self::PENDING) {
-            $this->reject(new CancellationException('Promise has been cancelled'));
+        // A parent's cancellation failure belongs to its immediate child.
+        while (true) {
+            try {
+                if ($failure !== null) {
+                    $promise->reject($failure);
+                    $failure = null;
+                }
+                if ($promise->state === self::PENDING) {
+                    $promise->reject(new CancellationException('Promise has been cancelled'));
+                }
+            } catch (\Throwable $e) {
+                $failure = $e;
+            }
+            if (!$chain) {
+                break;
+            }
+            $promise = array_pop($chain);
+        }
+
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
@@ -220,7 +269,8 @@ class Promise implements PromiseInterface
         if ($this->owner !== $coroutine) {
             throw $this->foreignCall($state === self::FULFILLED ? 'resolve' : 'reject');
         }
-        $adopted = self::unfinished($value);
+        // Only PromiseInterface values can have a Hypervel coroutine owner.
+        $adopted = $value instanceof PromiseInterface ? self::unfinished($value) : null;
         if ($adopted === $this) {
             // The value's chain leads back here, so settling would create a
             // cycle that waits and later settlements could never leave.
@@ -304,18 +354,18 @@ class Promise implements PromiseInterface
     /**
      * Call a stack of handlers using a specific callback index and value.
      *
-     * @param int   $index   1 (resolve) or 2 (reject).
-     * @param mixed $value   Value to pass to the callback.
-     * @param array $handler Array of handler data (promise and callbacks).
+     * @param int     $index   1 (resolve) or 2 (reject).
+     * @param mixed   $value   Value to pass to the callback.
+     * @param Handler $handler Array of handler data (promise and callbacks).
      */
     private static function callHandler(int $index, $value, array $handler): void
     {
-        /** @var PromiseInterface<mixed, mixed> $promise */
+        // Hypervel can read state directly because then() creates every child.
         $promise = $handler[0];
 
         // The promise may have been cancelled or resolved before placing
         // this thunk in the queue.
-        if (State::isSettled($promise)) {
+        if ($promise->state !== self::PENDING) {
             return;
         }
 
@@ -352,7 +402,10 @@ class Promise implements PromiseInterface
         } elseif ($this->waitFn) {
             $this->invokeWaitFn();
         } elseif ($this->waitList) {
-            $this->invokeWaitList();
+            $waitList = $this->waitList;
+            $this->waitList = null;
+            self::invokeWaitList($waitList);
+            unset($waitList);
         } else {
             // If there's no wait function, then reject the promise.
             $this->reject('Cannot wait on a promise that has '
@@ -388,12 +441,17 @@ class Promise implements PromiseInterface
         }
     }
 
-    private function invokeWaitList(): void
+    /**
+     * @param list<Promise<mixed, mixed>|PromiseBatch> $waitList
+     */
+    private static function invokeWaitList(array $waitList): void
     {
-        $waitList = $this->waitList;
-        $this->waitList = null;
-
         foreach ($waitList as $result) {
+            if ($result instanceof PromiseBatch) {
+                self::invokeWaitList($result->items);
+                continue;
+            }
+
             do {
                 $result->waitIfPending();
                 $result = $result->result;

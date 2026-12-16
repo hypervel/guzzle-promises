@@ -27,6 +27,9 @@ waited on, chained onto, or settled by another. This fork adds:
 - **Scoped task queues.** `ScopedTaskQueueInterface` lets a task queue that runs
   per coroutine track pending work, such as HTTP transfers, and cancel it when
   the coroutine ends. See [Task Queue](docs/promise-api.md#task-queue).
+- **Long chains.** Pending promises share groups of earlier promises instead of
+  copying the entire wait list at each step. Cancellation walks the chain
+  iteratively to keep stack traces short.
 - **Fixes not in upstream.** Resolving a promise with a promise that was already
   resolved with it throws a `LogicException` instead of creating a cycle. A
   single call to `Coroutine::cancel()` forwards cancellation to the current

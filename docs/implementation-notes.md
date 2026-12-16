@@ -9,7 +9,7 @@ Application code usually only needs the
 ## Iterative Resolution and Chaining
 
 Promises are resolved iteratively by moving pending handlers between promises.
-This keeps stack size constant even for very long `then()` chains.
+This keeps callback stack size constant even for very long `then()` chains.
 
 ```php
 <?php
@@ -33,9 +33,14 @@ var_dump($p->wait()); // int(1000)
 
 ```
 
-When a promise is fulfilled or rejected with a non-promise value, the promise
-takes ownership of each child promise's handlers and delivers values down the
-chain without recursion.
+When a promise is fulfilled or rejected with a non-promise value, the task
+queue delivers the result to its children without recursion.
+
+Each child keeps the wait order it inherited when it was created, even if a
+promise in the middle settles early. Hypervel groups long wait lists into
+shared batches. Walking the batches takes logarithmic stack depth, and dropping
+a long list avoids recursive destruction of a linked list on the coroutine
+stack.
 
 When a promise is resolved with another promise, the original promise transfers
 all of its pending handlers to the new promise. When the new promise is
