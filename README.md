@@ -40,6 +40,8 @@ waited on, chained onto, or settled by another. This fork adds:
   pending group even when only the task queue runs. An early result is preserved
   and later queued callbacks are skipped. Running the queue during registration
   or lowering the concurrency limit no longer drops items.
+- **Promise races.** `Utils::some()` keeps winners in input order even when keys
+  repeat or sort differently. Asking for zero winners skips lazy work.
 
 > [!IMPORTANT]
 > This fork keeps upstream's public API. Once installed, it replaces
