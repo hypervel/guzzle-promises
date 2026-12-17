@@ -99,21 +99,21 @@ class EachPromise implements PromisorInterface
             $this->createPromise();
             $this->iterable->rewind();
             $this->refillPending();
-            if (!$this->pending) {
+            if (!$this->pending && $this->aggregate->getState() === PromiseInterface::PENDING) {
                 Utils::queue()->add(function (): void {
-                    if (!$this->aggregate || State::isSettled($this->aggregate)) {
+                    if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
                         return;
                     }
 
                     try {
                         $this->checkIfFinished();
                     } catch (\Throwable $e) {
-                        $this->aggregate->reject($e);
+                        $this->rejectIfPending($e);
                     }
                 });
             }
         } catch (\Throwable $e) {
-            $this->aggregate->reject($e);
+            $this->rejectIfPending($e);
         }
 
         return $this->aggregate;
@@ -205,24 +205,10 @@ class EachPromise implements PromisorInterface
 
         $this->pending[$idx] = $promise->then(
             function ($value) use ($idx, $key): void {
-                if ($this->onFulfilled) {
-                    ($this->onFulfilled)(
-                        $value,
-                        $key,
-                        $this->aggregate
-                    );
-                }
-                $this->step($idx);
+                $this->step($idx, $key, $value, $this->onFulfilled);
             },
             function ($reason) use ($idx, $key): void {
-                if ($this->onRejected) {
-                    ($this->onRejected)(
-                        $reason,
-                        $key,
-                        $this->aggregate
-                    );
-                }
-                $this->step($idx);
+                $this->step($idx, $key, $reason, $this->onRejected);
             }
         );
 
@@ -245,8 +231,8 @@ class EachPromise implements PromisorInterface
             $this->iterable->next();
             $this->mutex = false;
         } catch (\Throwable $e) {
-            $this->aggregate->reject($e);
             $this->mutex = false;
+            $this->rejectIfPending($e);
 
             return false;
         }
@@ -259,24 +245,44 @@ class EachPromise implements PromisorInterface
             }
         }
 
-        return true;
+        // Hypervel stops admitting work if next() ran a callback that settled the aggregate.
+        return $this->aggregate->getState() === PromiseInterface::PENDING;
     }
 
-    private function step(int $idx): void
+    private function rejectIfPending(\Throwable $e): void
     {
-        // If the promise was already resolved, then ignore this step.
-        if (State::isSettled($this->aggregate)) {
+        if ($this->aggregate->getState() === PromiseInterface::PENDING) {
+            $this->aggregate->reject($e);
+        }
+    }
+
+    /**
+     * @param TKey           $key
+     * @param TValue|TReason $value
+     * @param callable|null  $callback
+     */
+    private function step(int $idx, $key, $value, $callback): void
+    {
+        if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
             return;
         }
 
-        unset($this->pending[$idx]);
+        // Hypervel forwards callback and refill errors to the aggregate.
+        // Otherwise only the internal child rejects when the queue runs.
+        try {
+            if ($callback) {
+                $callback($value, $key, $this->aggregate);
+                if (State::isSettled($this->aggregate)) {
+                    return;
+                }
+            }
 
-        // Only refill pending promises if we are not locked, preventing the
-        // EachPromise to recursively invoke the provided iterator, which
-        // cause a fatal error: "Cannot resume an already running generator"
-        if ($this->advanceIterator() && !$this->checkIfFinished()) {
-            // Add more pending promises if possible.
-            $this->refillPending();
+            unset($this->pending[$idx]);
+            if ($this->advanceIterator() && !$this->checkIfFinished()) {
+                $this->refillPending();
+            }
+        } catch (\Throwable $e) {
+            $this->rejectIfPending($e);
         }
     }
 

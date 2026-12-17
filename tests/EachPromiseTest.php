@@ -151,6 +151,69 @@ class EachPromiseTest extends TestCase
         $this->assertSame(1, $called);
     }
 
+    /** @dataProvider callbackFailures */
+    public function testQueuedCallbackFailureRejectsTheAggregate($first): void
+    {
+        $error = new \RuntimeException('callback failed');
+        $calls = 0;
+        $fail = static function () use (&$calls, $error): void {
+            ++$calls;
+            throw $error;
+        };
+        $aggregate = (new EachPromise([$first, 2], [
+            'rejected' => $fail,
+            'fulfilled' => $fail,
+        ]))->promise();
+        $aggregate->otherwise(static function ($reason) use (&$observed): void {
+            $observed = $reason;
+        });
+
+        P\Utils::queue()->run();
+        $this->assertSame($error, $observed);
+        $this->assertSame(1, $calls);
+    }
+
+    public static function callbackFailures(): array
+    {
+        return ['fulfilled' => [1], 'rejected' => [new RejectedPromise('failed')]];
+    }
+
+    public function testRefillFailureReachesTheAggregateWhenTheQueueRuns(): void
+    {
+        $error = new \RuntimeException('concurrency failed');
+        $calls = 0;
+        $aggregate = (new EachPromise([1, 2], [
+            'concurrency' => static function () use (&$calls, $error): int {
+                if (++$calls === 2) {
+                    throw $error;
+                }
+
+                return 1;
+            },
+        ]))->promise();
+
+        P\Utils::queue()->run();
+        $this->assertTrue(P\State::isRejected($aggregate));
+        $this->expectExceptionObject($error);
+        $aggregate->wait();
+    }
+
+    public function testIteratorFailureAfterEarlySettlementKeepsTheResult(): void
+    {
+        $items = static function (): \Generator {
+            yield 1;
+            P\Utils::queue()->run();
+            throw new \RuntimeException('late failure');
+        };
+        $each = new EachPromise($items(), [
+            'fulfilled' => static function ($value, $key, Promise $aggregate): void {
+                $aggregate->resolve('done');
+            },
+        ]);
+
+        $this->assertSame('done', $each->promise()->wait());
+    }
+
     public function testLimitsPendingPromises(): void
     {
         $pending = [new Promise(), new Promise(), new Promise(), new Promise()];
