@@ -121,21 +121,55 @@ class Promise implements PromiseInterface
             return $p;
         }
 
-        // Return a fulfilled promise and immediately invoke any callbacks.
-        if ($this->state === self::FULFILLED) {
-            $promise = Create::promiseFor($this->result);
+        $value = $this->result;
+        if (is_object($value) && method_exists($value, 'then')) {
+            if ($this->state === self::FULFILLED) {
+                return Create::promiseFor($value)->then($onFulfilled, $onRejected);
+            }
 
-            return $promise->then($onFulfilled, $onRejected);
+            $rejection = Create::rejectionFor($value);
+            $promise = $onRejected ? $rejection->then(null, $onRejected) : $rejection;
+        } elseif ($this->state === self::FULFILLED) {
+            // Hypervel queues callbacks on plain results without first
+            // wrapping them in a temporary fulfilled or rejected promise.
+            $promise = $onFulfilled ? self::queueHandler($onFulfilled, $value) : new FulfilledPromise($value);
+        } else {
+            $promise = $onRejected ? self::queueHandler($onRejected, $value) : new RejectedPromise($value);
         }
 
-        // It's either cancelled or rejected, so return a rejected promise
-        // and immediately invoke any callbacks.
-        $rejection = Create::rejectionFor($this->result);
-
         /** @var PromiseInterface<($onFulfilled is null ? TValue : TFulfilledValue)|($onRejected is null ? never : TRejectedValue), ($onFulfilled is null ? never : TFulfilledReason|\Throwable)|($onRejected is null ? TReason : TRejectedReason|\Throwable)> $promise */
-        $promise = $onRejected ? $rejection->then(null, $onRejected) : $rejection;
-
         return $promise;
+    }
+
+    /**
+     * @template TInput
+     * @template TResult
+     * @template TFailure = never
+     *
+     * @param callable(TInput): (TResult|PromiseInterface<TResult, TFailure>) $callback
+     * @param TInput                                                          $value
+     *
+     * @return self<TResult, TFailure|\Throwable>
+     */
+    private static function queueHandler(callable $callback, $value): self
+    {
+        $queue = Utils::queue();
+        $child = new self([$queue, 'run']);
+        $queue->add(static function () use ($child, $value, $callback): void {
+            if ($child->state !== self::PENDING) {
+                return;
+            }
+
+            try {
+                $child->resolve($callback($value));
+            } catch (\Throwable $e) {
+                if (State::isPending($child)) {
+                    $child->reject($e);
+                }
+            }
+        });
+
+        return $child;
     }
 
     /**

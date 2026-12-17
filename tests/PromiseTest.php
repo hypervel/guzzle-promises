@@ -481,6 +481,40 @@ class PromiseTest extends TestCase
         $this->assertSame('foo', $carry);
     }
 
+    public function testCancellingAChildSkipsItsQueuedCallbackOnASettledPromise(): void
+    {
+        $parent = new Promise();
+        $parent->resolve('done');
+        $called = false;
+        $child = $parent->then(static function () use (&$called): void {
+            $called = true;
+        });
+        $child->cancel();
+        P\Utils::queue()->run();
+
+        $this->assertFalse($called);
+        $this->expectException(CancellationException::class);
+        $child->wait();
+    }
+
+    public function testQueuedExceptionsOnlyRejectPendingChildren(): void
+    {
+        $parent = new Promise();
+        $parent->reject('failed');
+        $error = new \RuntimeException('handler failed');
+        $settled = $parent->otherwise(static function () use (&$settled, $error): void {
+            $settled->resolve('recovered');
+            throw $error;
+        });
+        $pending = $parent->otherwise(static function () use ($error): void {
+            throw $error;
+        });
+
+        $this->assertSame('recovered', $settled->wait());
+        $this->expectExceptionObject($error);
+        $pending->wait();
+    }
+
     public function testResolveWithoutValueBeforeThenNotifiesCallbackWithNull(): void
     {
         $p = new Promise();
