@@ -38,7 +38,8 @@ waited on, chained onto, or settled by another. This fork adds:
   makes after its `then()` throws.
 - **Promise groups.** If a callback or refill throws, `EachPromise` rejects the
   pending group even when only the task queue runs. An early result is preserved
-  and later queued callbacks are skipped.
+  and later queued callbacks are skipped. Running the queue during registration
+  or lowering the concurrency limit no longer drops items.
 
 > [!IMPORTANT]
 > This fork keeps upstream's public API. Once installed, it replaces
