@@ -32,8 +32,7 @@ waited on, chained onto, or settled by another. This fork adds:
   iteratively to keep stack traces short.
 - **Settled results.** A settled `Promise` can queue its callback directly for
   a plain value or rejection reason without creating a temporary wrapper.
-  `EachPromise` queues one task per plain input and skips the unused rejection
-  handler.
+  `EachPromise` queues one task per plain value or built-in fulfilled promise.
 - **Fixes not in upstream.** Resolving a promise with a promise that was already
   resolved with it throws a `LogicException` instead of creating a cycle. A
   single call to `Coroutine::cancel()` forwards cancellation to the current

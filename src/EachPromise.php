@@ -165,30 +165,28 @@ class EachPromise implements PromisorInterface
         $this->refilling = true;
 
         try {
-            // Check for exhaustion before calling the limit again on an empty pool.
-            if (!$this->pending && $this->cursorConsumed) {
-                $this->iterable->next();
-                $this->cursorConsumed = false;
-                if ($this->aggregate->getState() !== PromiseInterface::PENDING || $this->checkIfFinished()) {
-                    return;
-                }
-            }
-
             $limit = $this->concurrency ?: null;
             if ($limit !== null && is_callable($limit)) {
+                // Check for exhaustion before asking for more slots on an empty pool.
+                if (!$this->pending && $this->cursorConsumed) {
+                    $this->iterable->next();
+                    $this->cursorConsumed = false;
+                    if ($this->aggregate->getState() !== PromiseInterface::PENDING || $this->checkIfFinished()) {
+                        return;
+                    }
+                }
                 $limit = $limit(count($this->pending));
-            }
-
-            while (State::isPending($this->aggregate)) {
-                // next() can start a request. A shrinking window must leave
-                // the iterator on the last item we actually admitted.
-                if ($limit !== null && count($this->pending) >= $limit) {
+                if (State::isSettled($this->aggregate)) {
                     return;
                 }
+            }
+
+            // next() may start a request. Wait for room in the new window.
+            while ($limit === null || count($this->pending) < $limit) {
                 if ($this->cursorConsumed) {
                     $this->iterable->next();
                     $this->cursorConsumed = false;
-                    if (State::isSettled($this->aggregate)) {
+                    if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
                         return;
                     }
                 }
@@ -204,11 +202,10 @@ class EachPromise implements PromisorInterface
                 }
 
                 $value = $this->iterable->current();
-                if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
+                $this->cursorConsumed = true;
+                if (!$this->enqueue($value)) {
                     return;
                 }
-                $this->cursorConsumed = true;
-                $this->enqueue($value);
             }
         } catch (\Throwable $e) {
             $this->rejectIfPending($e);
@@ -218,18 +215,28 @@ class EachPromise implements PromisorInterface
     }
 
     /** @param TValue|PromiseInterface<TValue, TReason> $value */
-    private function enqueue($value): void
+    private function enqueue($value): bool
     {
-        if (is_object($value) && !$value instanceof PromiseInterface && method_exists($value, 'then')) {
-            $value = Create::promiseFor($value);
-            if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
-                return;
+        if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
+            return false;
+        }
+
+        if (is_object($value)) {
+            // Only the exact wrapper's wait() is a plain read. Subclasses
+            // and third-party promises must still control their own then().
+            if ($value::class === FulfilledPromise::class) {
+                $value = $value->wait();
+            } elseif (!$value instanceof PromiseInterface && method_exists($value, 'then')) {
+                $value = Create::promiseFor($value);
+                if (State::isSettled($this->aggregate)) {
+                    return false;
+                }
             }
         }
 
         $key = $this->iterable->key();
         if (State::isSettled($this->aggregate)) {
-            return;
+            return false;
         }
 
         // Iterable keys may not be unique, so we use a counter to
@@ -253,23 +260,27 @@ class EachPromise implements PromisorInterface
                 }
             });
 
-            return;
+            return State::isPending($this->aggregate);
         }
 
         // Reserve the slot first. A third-party then() can run the callback
         // before returning its child, in which case step() already removed it.
         $this->pending[$idx] = $value;
         $pending = $value->then(
-            function ($value) use ($idx, $key): void {
+            // Only the built-in rejection always discards this callback.
+            $value::class === RejectedPromise::class ? null : function ($value) use ($idx, $key): void {
                 $this->step($idx, $key, $value, $this->onFulfilled);
             },
             function ($reason) use ($idx, $key): void {
                 $this->step($idx, $key, $reason, $this->onRejected);
             }
         );
-        if (isset($this->pending[$idx]) && State::isPending($this->aggregate)) {
+        $accepting = State::isPending($this->aggregate);
+        if ($accepting && isset($this->pending[$idx])) {
             $this->pending[$idx] = $pending;
         }
+
+        return $accepting;
     }
 
     private function rejectIfPending(\Throwable $e): void
@@ -301,12 +312,10 @@ class EachPromise implements PromisorInterface
             }
 
             unset($this->pending[$idx]);
-            if ($this->iterable === null) {
-                if (!$this->pending) {
-                    $this->aggregate->resolve(null);
-                }
-            } elseif (!$this->refilling) {
+            if ($this->iterable !== null) {
                 $this->refillPending();
+            } elseif (!$this->pending) {
+                $this->aggregate->resolve(null);
             }
         } catch (\Throwable $e) {
             $this->rejectIfPending($e);
