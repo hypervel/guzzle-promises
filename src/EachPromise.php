@@ -101,7 +101,7 @@ class EachPromise implements PromisorInterface
             $this->refillPending();
             if (!$this->pending && $this->aggregate->getState() === PromiseInterface::PENDING) {
                 Utils::queue()->add(function (): void {
-                    if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
+                    if (State::isSettled($this->aggregate)) {
                         return;
                     }
 
@@ -132,13 +132,13 @@ class EachPromise implements PromisorInterface
                 while ($promise = current($this->pending)) {
                     next($this->pending);
                     $promise->wait();
-                    if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
+                    if (State::isSettled($this->aggregate)) {
                         return;
                     }
                 }
                 // Refill and re-sweep; give up only when nothing remains.
                 $this->refillPending();
-                if ($this->aggregate->getState() !== PromiseInterface::PENDING || !$this->pending) {
+                if (State::isSettled($this->aggregate) || !$this->pending) {
                     return;
                 }
             }
@@ -202,6 +202,9 @@ class EachPromise implements PromisorInterface
                 }
 
                 $value = $this->iterable->current();
+                if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
+                    return;
+                }
                 $this->cursorConsumed = true;
                 if (!$this->enqueue($value)) {
                     return;
@@ -217,21 +220,9 @@ class EachPromise implements PromisorInterface
     /** @param TValue|PromiseInterface<TValue, TReason> $value */
     private function enqueue($value): bool
     {
+        $promise = Create::promiseFor($value);
         if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
             return false;
-        }
-
-        if (is_object($value)) {
-            // Only the exact wrapper's wait() is a plain read. Subclasses
-            // and third-party promises must still control their own then().
-            if ($value::class === FulfilledPromise::class) {
-                $value = $value->wait();
-            } elseif (!$value instanceof PromiseInterface && method_exists($value, 'then')) {
-                $value = Create::promiseFor($value);
-                if (State::isSettled($this->aggregate)) {
-                    return false;
-                }
-            }
         }
 
         $key = $this->iterable->key();
@@ -243,32 +234,11 @@ class EachPromise implements PromisorInterface
         // guarantee uniqueness
         $idx = $this->nextPendingIndex++;
 
-        // Plain inputs can only fulfill. Hypervel queues one task without
-        // creating a temporary wrapper and an unused rejection handler.
-        if (!$value instanceof PromiseInterface) {
-            $queue = Utils::queue();
-            $pending = new Promise([$queue, 'run']);
-            $this->pending[$idx] = $pending;
-            $queue->add(function () use ($pending, $idx, $key, $value): void {
-                if ($pending->getState() !== PromiseInterface::PENDING) {
-                    return;
-                }
-
-                $this->step($idx, $key, $value, $this->onFulfilled);
-                if (State::isPending($pending)) {
-                    $pending->resolve(null);
-                }
-            });
-
-            return State::isPending($this->aggregate);
-        }
-
         // Reserve the slot first. A third-party then() can run the callback
         // before returning its child, in which case step() already removed it.
-        $this->pending[$idx] = $value;
-        $pending = $value->then(
-            // Only the built-in rejection always discards this callback.
-            $value::class === RejectedPromise::class ? null : function ($value) use ($idx, $key): void {
+        $this->pending[$idx] = $promise;
+        $pending = $promise->then(
+            function ($value) use ($idx, $key): void {
                 $this->step($idx, $key, $value, $this->onFulfilled);
             },
             function ($reason) use ($idx, $key): void {
