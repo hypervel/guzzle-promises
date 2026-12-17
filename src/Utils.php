@@ -252,6 +252,16 @@ final class Utils
         $results = [];
         $rejections = [];
 
+        // Hypervel skips lazy work when no winners are needed and sorts by
+        // position because keys may repeat or sort differently from the input.
+        if ($count === 0) {
+            $promises = [];
+        } elseif ($count > 1) {
+            $promises = is_array($promises)
+                ? array_values($promises)
+                : self::values(Create::iterFor($promises));
+        }
+
         $promise = Each::of(
             $promises,
             function ($value, $idx, PromiseInterface $p) use (&$results, $count): void {
@@ -282,6 +292,20 @@ final class Utils
 
         /** @var PromiseInterface<list<TValue>, \Throwable> $promise */
         return $promise;
+    }
+
+    /**
+     * @template T
+     *
+     * @param \Iterator<array-key, T> $promises
+     *
+     * @return \Generator<int, T>
+     */
+    private static function values(\Iterator $promises): \Generator
+    {
+        foreach ($promises as $promise) {
+            yield $promise;
+        }
     }
 
     /**

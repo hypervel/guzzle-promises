@@ -40,9 +40,9 @@ class EachPromise implements PromisorInterface
     /** @var Promise<mixed, mixed>|null */
     private ?Promise $aggregate = null;
 
-    private ?bool $mutex = null;
+    private bool $refilling = false;
 
-    private bool $stepWhileLocked = false;
+    private bool $cursorConsumed = false;
 
     /**
      * Configuration hash can include the following key value pairs:
@@ -99,21 +99,21 @@ class EachPromise implements PromisorInterface
             $this->createPromise();
             $this->iterable->rewind();
             $this->refillPending();
-            if (!$this->pending) {
+            if (!$this->pending && $this->aggregate->getState() === PromiseInterface::PENDING) {
                 Utils::queue()->add(function (): void {
-                    if (!$this->aggregate || State::isSettled($this->aggregate)) {
+                    if (State::isSettled($this->aggregate)) {
                         return;
                     }
 
                     try {
                         $this->checkIfFinished();
                     } catch (\Throwable $e) {
-                        $this->aggregate->reject($e);
+                        $this->rejectIfPending($e);
                     }
                 });
             }
         } catch (\Throwable $e) {
-            $this->aggregate->reject($e);
+            $this->rejectIfPending($e);
         }
 
         return $this->aggregate;
@@ -121,7 +121,6 @@ class EachPromise implements PromisorInterface
 
     private function createPromise(): void
     {
-        $this->mutex = false;
         $this->aggregate = new Promise(function (): void {
             while (true) {
                 if ($this->checkIfFinished()) {
@@ -157,133 +156,146 @@ class EachPromise implements PromisorInterface
 
     private function refillPending(): void
     {
-        if (!$this->concurrency) {
-            // Add all pending promises.
-            while ($this->addPending() && $this->advanceIterator()) {
+        // Hypervel guards the entire refill. Even then() or the concurrency
+        // callback can run the queue while we're registering an item.
+        if ($this->refilling || $this->iterable === null) {
+            return;
+        }
+
+        $this->refilling = true;
+
+        try {
+            $limit = $this->concurrency ?: null;
+            if ($limit !== null && is_callable($limit)) {
+                // Check for exhaustion before asking for more slots on an empty pool.
+                if (!$this->pending && $this->cursorConsumed) {
+                    $this->iterable->next();
+                    $this->cursorConsumed = false;
+                    if ($this->aggregate->getState() !== PromiseInterface::PENDING || $this->checkIfFinished()) {
+                        return;
+                    }
+                }
+                $limit = $limit(count($this->pending));
+                if (State::isSettled($this->aggregate)) {
+                    return;
+                }
             }
 
-            return;
-        }
+            // next() may start a request. Wait for room in the new window.
+            while ($limit === null || count($this->pending) < $limit) {
+                if ($this->cursorConsumed) {
+                    $this->iterable->next();
+                    $this->cursorConsumed = false;
+                    if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
+                        return;
+                    }
+                }
 
-        // Add only up to N pending promises.
-        $concurrency = is_callable($this->concurrency)
-            ? ($this->concurrency)(count($this->pending))
-            : $this->concurrency;
-        // The callable can settle the aggregate; admit nothing more.
-        if (State::isSettled($this->aggregate)) {
-            return;
-        }
-        $concurrency = max($concurrency - count($this->pending), 0);
-        // Concurrency may be set to 0 to disallow new promises.
-        if (!$concurrency) {
-            return;
-        }
-        // Add the first pending promise.
-        $this->addPending();
-        // Note this is special handling for concurrency=1 so that we do
-        // not advance the iterator after adding the first promise. This
-        // helps work around issues with generators that might not have the
-        // next value to yield until promise callbacks are called.
-        while (--$concurrency
-            && $this->advanceIterator()
-            && $this->addPending()) {
+                if (!$this->iterable->valid()) {
+                    // Later appends belong to an explicit recursive pass.
+                    $this->iterable = null;
+                    if (!$this->pending && $this->nextPendingIndex > 0 && $this->aggregate->getState() === PromiseInterface::PENDING) {
+                        $this->aggregate->resolve(null);
+                    }
+
+                    return;
+                }
+
+                $value = $this->iterable->current();
+                if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
+                    return;
+                }
+                $this->cursorConsumed = true;
+                if (!$this->enqueue($value)) {
+                    return;
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->rejectIfPending($e);
+        } finally {
+            $this->refilling = false;
         }
     }
 
-    private function addPending(): bool
+    /** @param TValue|PromiseInterface<TValue, TReason> $value */
+    private function enqueue($value): bool
     {
-        if (!$this->iterable || !$this->iterable->valid()) {
+        $promise = Create::promiseFor($value);
+        if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
             return false;
         }
 
-        $promise = Create::promiseFor($this->iterable->current());
         $key = $this->iterable->key();
+        if (State::isSettled($this->aggregate)) {
+            return false;
+        }
 
         // Iterable keys may not be unique, so we use a counter to
         // guarantee uniqueness
         $idx = $this->nextPendingIndex++;
 
-        $this->pending[$idx] = $promise->then(
+        // Reserve the slot first. A third-party then() can run the callback
+        // before returning its child, in which case step() already removed it.
+        $this->pending[$idx] = $promise;
+        $pending = $promise->then(
             function ($value) use ($idx, $key): void {
-                if ($this->onFulfilled) {
-                    ($this->onFulfilled)(
-                        $value,
-                        $key,
-                        $this->aggregate
-                    );
-                }
-                $this->step($idx);
+                $this->step($idx, $key, $value, $this->onFulfilled);
             },
             function ($reason) use ($idx, $key): void {
-                if ($this->onRejected) {
-                    ($this->onRejected)(
-                        $reason,
-                        $key,
-                        $this->aggregate
-                    );
-                }
-                $this->step($idx);
+                $this->step($idx, $key, $reason, $this->onRejected);
             }
         );
-
-        return true;
-    }
-
-    private function advanceIterator(): bool
-    {
-        // Place a lock on the iterator so that we ensure to not recurse,
-        // preventing fatal generator errors.
-        if ($this->mutex) {
-            $this->stepWhileLocked = true;
-
-            return false;
+        $accepting = State::isPending($this->aggregate);
+        if ($accepting && isset($this->pending[$idx])) {
+            $this->pending[$idx] = $pending;
         }
 
-        $this->mutex = true;
+        return $accepting;
+    }
 
-        try {
-            $this->iterable->next();
-            $this->mutex = false;
-        } catch (\Throwable $e) {
+    private function rejectIfPending(\Throwable $e): void
+    {
+        if ($this->aggregate->getState() === PromiseInterface::PENDING) {
             $this->aggregate->reject($e);
-            $this->mutex = false;
-
-            return false;
         }
-
-        // Run the completion check that locked steps skipped.
-        if ($this->stepWhileLocked) {
-            $this->stepWhileLocked = false;
-            if (!State::isSettled($this->aggregate)) {
-                $this->checkIfFinished();
-            }
-        }
-
-        return true;
     }
 
-    private function step(int $idx): void
+    /**
+     * @param TKey           $key
+     * @param TValue|TReason $value
+     * @param callable|null  $callback
+     */
+    private function step(int $idx, $key, $value, $callback): void
     {
-        // If the promise was already resolved, then ignore this step.
-        if (State::isSettled($this->aggregate)) {
+        if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
             return;
         }
 
-        unset($this->pending[$idx]);
+        // Hypervel forwards callback and refill errors to the aggregate.
+        // Otherwise only the internal child rejects when the queue runs.
+        try {
+            if ($callback) {
+                $callback($value, $key, $this->aggregate);
+                if (State::isSettled($this->aggregate)) {
+                    return;
+                }
+            }
 
-        // Only refill pending promises if we are not locked, preventing the
-        // EachPromise to recursively invoke the provided iterator, which
-        // cause a fatal error: "Cannot resume an already running generator"
-        if ($this->advanceIterator() && !$this->checkIfFinished()) {
-            // Add more pending promises if possible.
-            $this->refillPending();
+            unset($this->pending[$idx]);
+            if ($this->iterable !== null) {
+                $this->refillPending();
+            } elseif (!$this->pending) {
+                $this->aggregate->resolve(null);
+            }
+        } catch (\Throwable $e) {
+            $this->rejectIfPending($e);
         }
     }
 
     /** @phpstan-impure */
     private function checkIfFinished(): bool
     {
-        if (!$this->pending && !$this->iterable->valid()) {
+        if (!$this->pending && ($this->iterable === null || !$this->iterable->valid())) {
             // Resolve the promise if there's nothing left to do.
             $this->aggregate->resolve(null);
 

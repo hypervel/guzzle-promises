@@ -27,12 +27,21 @@ waited on, chained onto, or settled by another. This fork adds:
 - **Scoped task queues.** `ScopedTaskQueueInterface` lets a task queue that runs
   per coroutine track pending work, such as HTTP transfers, and cancel it when
   the coroutine ends. See [Task Queue](docs/promise-api.md#task-queue).
+- **Long chains.** Pending promises share groups of earlier promises instead of
+  copying the entire wait list at each step. Cancellation walks the chain
+  iteratively to keep stack traces short.
 - **Fixes not in upstream.** Resolving a promise with a promise that was already
   resolved with it throws a `LogicException` instead of creating a cycle. A
   single call to `Coroutine::cancel()` forwards cancellation to the current
   promise once. A promise from `Create::promiseFor()` ignores a foreign
   thenable's calls after the first, as Promises/A+ requires, including calls it
   makes after its `then()` throws.
+- **Promise groups.** If a callback or refill throws, `EachPromise` rejects the
+  pending group even when only the task queue runs. An early result is preserved
+  and later queued callbacks are skipped. Running the queue during registration
+  or lowering the concurrency limit no longer drops items.
+- **Promise races.** `Utils::some()` keeps winners in input order even when keys
+  repeat or sort differently. Asking for zero winners skips lazy work.
 
 > [!IMPORTANT]
 > This fork keeps upstream's public API. Once installed, it replaces
