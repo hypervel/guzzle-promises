@@ -220,9 +220,11 @@ class EachPromise implements PromisorInterface
     /** @param TValue|PromiseInterface<TValue, TReason> $value */
     private function enqueue($value): void
     {
-        $promise = Create::promiseFor($value);
-        if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
-            return;
+        if (is_object($value) && !$value instanceof PromiseInterface && method_exists($value, 'then')) {
+            $value = Create::promiseFor($value);
+            if ($this->aggregate->getState() !== PromiseInterface::PENDING) {
+                return;
+            }
         }
 
         $key = $this->iterable->key();
@@ -234,10 +236,30 @@ class EachPromise implements PromisorInterface
         // guarantee uniqueness
         $idx = $this->nextPendingIndex++;
 
+        // Plain inputs can only fulfill. Hypervel queues one task without
+        // creating a temporary wrapper and an unused rejection handler.
+        if (!$value instanceof PromiseInterface) {
+            $queue = Utils::queue();
+            $pending = new Promise([$queue, 'run']);
+            $this->pending[$idx] = $pending;
+            $queue->add(function () use ($pending, $idx, $key, $value): void {
+                if ($pending->getState() !== PromiseInterface::PENDING) {
+                    return;
+                }
+
+                $this->step($idx, $key, $value, $this->onFulfilled);
+                if (State::isPending($pending)) {
+                    $pending->resolve(null);
+                }
+            });
+
+            return;
+        }
+
         // Reserve the slot first. A third-party then() can run the callback
         // before returning its child, in which case step() already removed it.
-        $this->pending[$idx] = $promise;
-        $pending = $promise->then(
+        $this->pending[$idx] = $value;
+        $pending = $value->then(
             function ($value) use ($idx, $key): void {
                 $this->step($idx, $key, $value, $this->onFulfilled);
             },
