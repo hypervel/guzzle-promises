@@ -1,6 +1,6 @@
 {
     "require": {
-        "php": "^8.4",
+        "php": "^8.5",
         "phpstan/phpstan": "2.1.55",
         "phpstan/phpstan-deprecation-rules": "2.0.4"
     },

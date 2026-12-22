@@ -28,8 +28,8 @@
         }
     ],
     "require": {
-        "php": "^8.4",
-        "ext-swoole": "^6.3.1-stable",
+        "php": "^8.5",
+        "ext-swoole": "^6.3.2-stable",
         "symfony/deprecation-contracts": "^2.5 || ^3.0"
     },
     "require-dev": {
